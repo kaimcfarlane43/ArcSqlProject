@@ -40,12 +40,12 @@
         },
         "storage": {
             "data": {
-                "className": "",
+                "className": "standard",
                 "size": "15Gi",
                 "accessMode": "ReadWriteOnce"
             },
             "logs": {
-                "className": "",
+                "className": "standard",
                 "size": "10Gi",
                 "accessMode": "ReadWriteOnce"
             }
@@ -71,6 +71,7 @@
                 "autoUploadLogs": "false"
             },
             "controller": {
+                "displayName": "arc-dc",
                 "logs.rotation.size": "5000",
                 "logs.rotation.days": "7"
             },
