@@ -67,6 +67,7 @@
                 "subscription": "fe89258d-f9e5-4099-91a0-27fb076ef6c4",
                 "resourceGroup": "arc-rg",
                 "location": "eastus",
+                "connectionMode": "direct",
                 "autoUploadMetrics": "false",
                 "autoUploadLogs": "false"
             },

@@ -1,0 +1,102 @@
+[1mdiff --git a/README.md b/README.md[m
+[1mindex d992144..82edb3c 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -1 +1,94 @@[m
+[31m-# ArcSqlProject[m
+\ No newline at end of file[m
+[32m+[m[32m# ArcSqlProject[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m## Doc Additions[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32mThings we had to add/change beyond the standard tutorial steps, and the errors that occurred without them.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 1. `custom/control.json` / `custom/dc-k8s.yaml` — explicit storage `className`[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Added:** Set `spec.storage.data.className` and `spec.storage.logs.className` to `"standard"` (the kind cluster's default StorageClass), instead of leaving them as `""`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Why:** An empty string for `className` explicitly tells Kubernetes "do not use any storage class," which is different from omitting the field (which would fall back to the cluster default). Kind's default StorageClass isn't picked up automatically when `className` is set to `""`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Error without it:**[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mWarning  FailedScheduling  pod/control-q4cc7    0/1 nodes are available: pod has unbound immediate PersistentVolumeClaims.[m[41m[m
+[32m+[m[32mNormal   FailedBinding     persistentvolumeclaim/data-control   no persistent volumes available for this claim and no storage class is set[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mThe `control` and `controldb` pods stayed `Pending` forever because their PVCs could never bind.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 2. `settings.controller.displayName` — required field[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Added:** `spec.settings.controller.displayName` (set to `arc-dc`) in both `control.json` and `dc-k8s.yaml`. This field isn't mentioned in the basic `azure-arc-kubeadm` config-init output.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Why:** The `arc-webhook-svc` admission webhook rejects the DataController's own status updates if this field is missing, even though the resource itself gets created successfully.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Error without it:**[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mWarning  PreCreationFailed  datacontroller  Forbidden: admission webhook "arc-webhook-svc.arc-data-services.svc" denied the request:[m[41m[m
+[32m+[m[32mRequired field 'settings.controller.displayName' is missing in the specification.[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mThe DataController pods ran fine, but the `DataController` resource stayed stuck in `DeployingController` state indefinitely because it could never report `Ready`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 3. `settings.azure.connectionMode: direct` — required for Azure/Custom Location registration[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Added:** `spec.settings.azure.connectionMode: "direct"`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Why:** Deploying the DataController via a plain `kubectl apply -f dc-k8s.yaml` only creates the local Kubernetes custom resource — it does **not** register a corresponding `Microsoft.AzureArcData/dataControllers` resource in Azure under the Custom Location. Creating a SQL Managed Instance through Azure Resource Manager requires that ARM-side registration to exist.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Error without it:**[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mBadRequest: No Data Controller with the same subscription and resource group as this instance was found in the extendedLocation.[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32m(seen when PUT-ing the `sqlManagedInstances` resource via `az rest`)[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Fix used:** Since `az arcdata dc create --connectivity-mode direct` hit an unrelated CLI bug (`InvalidTemplate: The template reference 'arc-data-services' is not valid`), we registered the DataController directly with an ARM REST call instead of the CLI:[m[41m[m
+[32m+[m[32m```bash[m[41m[m
+[32m+[m[32maz rest --method PUT \[m[41m[m
+[32m+[m[32m  --url "https://management.azure.com/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.AzureArcData/dataControllers/arc-dc?api-version=2023-01-15-preview" \[m[41m[m
+[32m+[m[32m  --body @custom/dc-body.json[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32m`dc-body.json` wraps the same `spec` as `dc-k8s.yaml` inside `properties.k8sRaw`, plus `location` and `extendedLocation` (the Custom Location resource ID) at the top level — this mirrors the internal shape Azure uses once a DataController is created the "normal" way.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 4. `sqlmi-body.json` — top-level `properties.licenseType`[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Added:** `licenseType` directly under the top-level `properties` object, not just inside `properties.k8sRaw.spec`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Why:** ARM validates `licenseType` from `properties` before it ever looks at the embedded Kubernetes spec in `k8sRaw`. Having it only in `k8sRaw.spec` (which matches the Kubernetes CRD schema) isn't enough for the ARM-level request to pass validation.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Error without it:**[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mBadRequest: Invalid license type specified. LicenseType must be either 'BasePrice', 'LicenseIncluded' or 'DisasterRecovery'[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 5. `custom/dc-k8s.yaml` — didn't exist, had to be generated[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Added:** Converted `custom/control.json` (the output of `az arcdata dc config init --source azure-arc-kubeadm --path ./custom`) into YAML, with `metadata.name` changed to `arc-dc` and `metadata.namespace: arc-data-services` added, since the docs reference applying a `dc-k8s.yaml` manifest by name but only describe generating `control.json`.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 6. Docker Desktop must be running before `kind`/`docker` work in WSL[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Why:** Even with WSL integration enabled in Docker Desktop settings, the `docker` CLI is unavailable inside the WSL distro until the Docker Desktop app itself is actually running on Windows.[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m**Error without it:**[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[32mThe command 'docker' could not be found in this WSL 2 distro.[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m### 7. Arc-enabled PostgreSQL is retired[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32mThe tutorial's PostgreSQL command contains placeholders. Passing `<sub-id>`[m[41m[m
+[32m+[m[32mliterally produces `InvalidSubscriptionId` before Azure reads the request body.[m[41m[m
+[32m+[m[32mFor this project, the expanded resource URL would be:[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32m```text[m[41m[m
+[32m+[m[32mhttps://management.azure.com/subscriptions/fe89258d-f9e5-4099-91a0-27fb076ef6c4/resourceGroups/arc-rg/providers/Microsoft.AzureArcData/postgresInstances/arc-postgres?api-version=2023-01-15-preview[m[41m[m
+[32m+[m[32m```[m[41m[m
+[32m+[m[41m[m
+[32m+[m[32mThe command also requires a separate `postgres-body.json`; a Kubernetes YAML[m[41m[m
+[32m+[m[32mfile is not required for this ARM flow. However, Azure Arc-enabled PostgreSQL[m[41m[m
+[32m+[m[32mretired on July 14, 2025. This cluster runs Arc Data extension `1.46.0` with[m[41m[m
+[32m+[m[32mimage tag `v1.46.0_2026-05-12`, so PostgreSQL is not supported by the installed[m[41m[m
+[32m+[m[32mrelease. Do not create a legacy request body or downgrade the extension for this[m[41m[m
+[32m+[m[32mtutorial. The `Microsoft.AzureArcData/PostgresInstances` API remains advertised[m[41m[m
+[32m+[m[32mby the resource provider for compatibility, but that does not restore product[m[41m[m
+[32m+[m[32mor extension support.[m
+\ No newline at end of file[m
