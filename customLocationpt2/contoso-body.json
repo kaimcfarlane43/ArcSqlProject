@@ -1,0 +1,16 @@
+{
+    "location": "eastus",
+    "extendedLocation": {
+        "type": "CustomLocation",
+        "name": "/subscriptions/fe89258d-f9e5-4099-91a0-27fb076ef6c4/resourceGroups/arc-rg/providers/Microsoft.ExtendedLocation/customLocations/contoso-custom-location"
+    },
+    "properties": {
+        "dummyVolume": {
+            "sizeLimit": "1Gi"
+        },
+        "serviceAccountName": "cassandra",
+        "nodes": 3,
+        "cluster": "test-cluster",
+        "datacenter": "dc1"
+    }
+}

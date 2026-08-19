@@ -107,6 +107,11 @@ does not restore product or extension support.
 
 ### 8. Step 7 blocker — PostgreSQL never leaves `Creating`
 
+> **Superseded by section 13.** This failure is specific to extension
+> `1.46.0`. Pinning the extension to `1.39.0` resolves it and PostgreSQL
+> deploys successfully. The diagnosis below is kept because it documents how
+> the cause was narrowed down.
+
 ARM accepts the PUT and reports `provisioningState: Succeeded`, but the
 in-cluster custom resource stalls permanently:
 
@@ -321,3 +326,167 @@ kubectl exec -it arc-sqlmi-0 -n arc-data-services -c arc-sqlmi -- \
   /opt/mssql-tools18/bin/sqlcmd -S localhost -U arcuser -C -d arcdemo \
   -Q "SELECT * FROM dbo.Widgets;"
 ```
+
+### 13. PostgreSQL — SOLVED by pinning the extension to 1.39.0
+
+Section 8 concluded Step 7 was impossible. That was wrong. PostgreSQL
+deploys successfully on **extension version 1.39.0**, the last release before
+the July 14, 2025 retirement. The blocker was never the schema, the
+credentials, or the infrastructure — it was the controller image.
+
+| Version | Date | PostgreSQL |
+| --- | --- | --- |
+| `v1.39.0_2025-05-13` | May 13, 2025 | **Works** |
+| — | July 14, 2025 | Retired |
+| `v1.46.0_2026-05-12` | May 2026 | `PreCreationFailed` — dead reconciler |
+
+Verified result on the pinned cluster:
+
+```text
+NAME           STATUS   READY-PODS   PRIMARY-ENDPOINT   RUNNING-VERSION      AGE
+arc-postgres   Ready    1/1          172.18.0.3:30194   v1.39.0_2025-05-13   119s
+
+pod/arc-postgres-0   4/4   Running
+statefulset.apps/arc-postgres   1/1
+persistentvolumeclaim/data-...-arc-postgres-0   Bound   5Gi
+persistentvolumeclaim/logs-...-arc-postgres-0   Bound   5Gi
+```
+
+The working files are in `postgresRetry/`.
+
+#### Why a second cluster is required
+
+Data Controller upgrades are **one-way**. `1.46.0` cannot be downgraded to
+`1.39.0` in place, and uninstalling the extension would destroy `arc-dc`,
+`arc-sqlmi`, and the `arcdemo` database. Build the pinned stack on a separate
+Kind cluster and leave the working SQL MI demo intact.
+
+#### Confirm 1.39.0 is still published
+
+```bash
+az k8s-extension extension-types list-versions \
+  --extension-type microsoft.arcdataservices \
+  --resource-group arc-rg \
+  --cluster-name arc-kind-cluster \
+  --cluster-type connectedClusters \
+  --query "[].version" -o tsv | sort -V
+```
+
+Newer CLI builds reject `--location` here and require the cluster arguments.
+
+#### Pin the extension
+
+`--auto-upgrade false` is the critical flag. Without it the extension
+immediately upgrades to the latest version and reintroduces the failure.
+
+```bash
+az k8s-extension create \
+  --name arc-data-services \
+  --extension-type microsoft.arcdataservices \
+  --cluster-name arc-pg-cluster \
+  --resource-group arc-rg \
+  --cluster-type connectedClusters \
+  --scope cluster \
+  --release-namespace arc-data-services \
+  --version 1.39.0 \
+  --auto-upgrade false \
+  --config Microsoft.CustomLocation.ServiceAccount=sa-arc-bootstrapper
+```
+
+The Data Controller `imageTag` must match the pinned extension, or the
+controller pulls a newer image and the failure returns. See
+`postgresRetry/dc-k8s.yaml`:
+
+```yaml
+  docker:
+    registry: mcr.microsoft.com
+    repository: arcdata
+    imageTag: v1.39.0_2025-05-13
+```
+
+Verify the pin held before going any further:
+
+```bash
+kubectl get pod -n arc-data-services -l app=controller \
+  -o jsonpath='{.items[0].spec.containers[0].image}'; echo
+```
+
+#### `--custom-locations-oid` must be the object ID, not the application ID
+
+`az connectedk8s enable-features` failed to look up the Custom Locations OID
+because a conditional access policy blocked the Microsoft Graph call:
+
+```text
+AADSTS530084: Access has been blocked by conditional access token protection policy
+Important! Custom Location feature wasn't enabled due to insufficient privileges
+```
+
+Supplying the OID manually skips the Graph call. Passing the well-known
+*application* ID `bc313c14-388c-4e7d-a58e-70017303ee3b` is **wrong** — the flag
+wants the tenant-specific service principal *object* ID. With the application
+ID, `enable-features` reports success but `az customlocation create` fails:
+
+```text
+(UnauthorizedNamespaceError) "Microsoft.ExtendedLocation" resource provider does not
+have the required permissions to create a namespace on the cluster.
+```
+
+Recover the correct value from a cluster where custom locations already work:
+
+```bash
+kubectl --context kind-arc-kind-cluster get clusterrolebinding \
+  -o custom-columns='NAME:.metadata.name,SUBJECT:.subjects[*].name' \
+  | grep -Ei '[0-9a-f]{8}-[0-9a-f]{4}-'
+```
+
+Then re-run with it:
+
+```bash
+az connectedk8s enable-features \
+  --name arc-pg-cluster \
+  --resource-group arc-rg \
+  --features cluster-connect custom-locations \
+  --custom-locations-oid "$CL_OID"
+```
+
+Because the CLI cannot validate a manually supplied OID, always confirm
+afterward:
+
+```bash
+az customlocation show --resource-group arc-rg --name arc-pg-custom-location \
+  --query provisioningState -o tsv
+```
+
+#### `Accepted` does not mean deployed
+
+The ARM `PUT` returns `provisioningState: Accepted` immediately, and
+`kubectl get postgresql` reports `No resources found` for a short window
+afterward. Neither indicates success. Wait for the CR, then confirm real
+workloads exist:
+
+```bash
+kubectl get postgresql -n arc-data-services
+kubectl get pods,pvc,statefulset -n arc-data-services | grep -i postgres
+```
+
+`STATUS: Ready` with a bound PVC and a running pod is the only proof. In the
+1.46.0 attempt, ARM also reported success while the cluster created nothing.
+
+#### Connecting to PostgreSQL — the role is `arcuser`, not `postgres`
+
+```bash
+kubectl exec -it arc-postgres-0 -n arc-data-services -c postgres -- psql -U arcuser -d postgres
+```
+
+An Arc-deployed instance has no `postgres` role. The admin role comes from
+`basicLoginInformation` in the ARM body, so `-U postgres` fails:
+
+```text
+psql: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed:
+FATAL:  role "postgres" does not exist
+```
+
+`-d postgres` is still correct — that is the default *database*, which does
+exist. No port-forward is needed here because `kubectl exec` runs `psql`
+inside the pod, connecting over the local Unix socket rather than TCP.
+Port-forward is only required for external clients.
