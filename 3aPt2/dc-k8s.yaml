@@ -1,0 +1,62 @@
+apiVersion: arcdata.microsoft.com/v5
+kind: DataController
+metadata:
+  name: arc-aad-dc
+  namespace: arc-data-services
+spec:
+  infrastructure: other
+  docker:
+    registry: mcr.microsoft.com
+    repository: arcdata
+    # Must match the pinned extension version 1.39.0
+    imageTag: v1.39.0_2025-05-13
+    imagePullPolicy: Always
+  credentials:
+    serviceAccount: sa-arc-controller
+    dockerRegistry: arc-private-registry
+  resources:
+    controller:
+      requests:
+        cpu: 400m
+        memory: 2Gi
+      limits:
+        cpu: 1800m
+        memory: 2Gi
+    controllerDb:
+      requests:
+        cpu: 200m
+        memory: 4Gi
+      limits:
+        cpu: 800m
+        memory: 6Gi
+  storage:
+    data:
+      className: standard
+      size: 15Gi
+      accessMode: ReadWriteOnce
+    logs:
+      className: standard
+      size: 10Gi
+      accessMode: ReadWriteOnce
+  security:
+    allowDumps: true
+    allowNodeMetricsCollection: true
+    allowPodMetricsCollection: true
+  services:
+    - name: controller
+      serviceType: NodePort
+      port: 30080
+  settings:
+    azure:
+      subscription: fe89258d-f9e5-4099-91a0-27fb076ef6c4
+      resourceGroup: arc-rg
+      location: eastus
+      connectionMode: direct
+      autoUploadMetrics: "false"
+      autoUploadLogs: "false"
+    controller:
+      displayName: arc-aad-dc
+      logs.rotation.size: "5000"
+      logs.rotation.days: "7"
+    ElasticSearch:
+      vm.max_map_count: "-1"

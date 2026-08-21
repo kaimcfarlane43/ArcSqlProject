@@ -2,3 +2,6 @@
 custom/postgres-body.json
 custom/sqlmi-body.json
 postgresRetry/postgres-body.json
+3aPt2/postgres-body.json
+3aPt2/sqlmi-body.json
+3aPt2/env.sh
