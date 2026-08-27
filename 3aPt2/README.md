@@ -296,11 +296,23 @@ AADSTS530084: Access has been blocked by conditional access token protection pol
 supplied alongside it, otherwise the CLI still calls Graph to discover the
 type. Every role assignment below uses the same form for this reason.
 
-Verify:
+Verify. `az role assignment list` cannot be used here — it resolves every
+`principalId` to a display name through Graph and hits the same block. Read the
+assignments straight from ARM instead:
 
 ```bash
-az role assignment list --scope "$ARM_ID_CLUSTER" \
-  --query "[].{role:roleDefinitionName, principal:principalId}" -o table
+az rest --method GET \
+  --url "https://management.azure.com$ARM_ID_CLUSTER/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&\$filter=atScope()" \
+  --query "value[].{principal:properties.principalId, roleDefId:properties.roleDefinitionId}" -o table
+```
+
+`\$filter` must stay escaped, or bash expands it to nothing and every
+subscription-inherited assignment is returned. To map a role name to the GUID
+in `roleDefId`:
+
+```bash
+az role definition list --name "Connected Cluster Managed Identity CheckAccess Reader" \
+  --query "[0].id" -o tsv
 ```
 
 ### 10.2 Enable the feature
@@ -329,10 +341,26 @@ into the Kind config at creation time.
 
 That script copies `guard-authn-webhook.yaml` and `guard-authz-webhook.yaml`
 out of the `azure-arc-guard-manifests` secret into `/etc/guard` on the node,
-backs up the apiserver manifest, and prints the exact edits. Then:
+backs up the apiserver manifest, and prints the exact edits.
+
+Confirm the directory really exists before touching the manifest. The patched
+manifest mounts `/etc/guard` with `hostPath` `type: Directory`, and if the
+directory is missing the kubelet refuses to start the pod at all:
 
 ```bash
-docker exec -it arc-aad-cluster-control-plane vi /etc/kubernetes/manifests/kube-apiserver.yaml
+docker exec arc-aad-cluster-control-plane ls -l /etc/guard
+```
+
+Both webhook files must be listed and non-empty. If the directory is absent,
+rerun the script and read its output — a failure in the `kubectl` extraction
+step leaves nothing to copy, and the rest of the run is a no-op.
+
+The Kind node image ships no editor — `vi`, `vim`, and `nano` are all absent.
+Copy the manifest out, edit it on the host, and copy it back:
+
+```bash
+docker cp arc-aad-cluster-control-plane:/etc/kubernetes/manifests/kube-apiserver.yaml /tmp/kube-apiserver.yaml
+nano /tmp/kube-apiserver.yaml
 ```
 
 Add these arguments:
@@ -346,13 +374,25 @@ Add these arguments:
     - --authorization-webhook-version=v1
 ```
 
-Change the existing authorization mode to include `Webhook`:
+Change the existing authorization mode to include `Webhook`. Edit the existing
+line — do not append a second one. A duplicate `--authorization-mode` is
+resolved by last-value-wins in `pflag`, which happens to work but hides the
+mistake:
 
 ```yaml
     - --authorization-mode=Node,RBAC,Webhook
 ```
 
-Add the volume and mount:
+Add the volume and mount. **Indentation is the thing that breaks this** — the
+`- mountPath` entry must align with its siblings at four spaces. Three spaces
+ends the block and the kubelet rejects the entire file:
+
+```yaml
+    volumeMounts:
+    - mountPath: /etc/guard
+      name: azure-rbac
+      readOnly: true
+```
 
 ```yaml
   volumes:
@@ -362,12 +402,24 @@ Add the volume and mount:
     name: azure-rbac
 ```
 
-```yaml
-    volumeMounts:
-    - mountPath: /etc/guard
-      name: azure-rbac
-      readOnly: true
+Validate before copying it back, because a parse error takes the cluster down:
+
+```bash
+python3 -c "import yaml; yaml.safe_load(open('/tmp/kube-apiserver.yaml')); print('YAML OK')"
 ```
+
+Copy it back through `/root`, then `mv` into place. `/tmp` inside a Kind node
+is a tmpfs mounted by systemd after start, so `docker cp` writes underneath the
+mount and the file is invisible to processes in the container:
+
+```bash
+docker cp /tmp/kube-apiserver.yaml arc-aad-cluster-control-plane:/root/kube-apiserver.yaml.new
+docker exec arc-aad-cluster-control-plane \
+  mv /root/kube-apiserver.yaml.new /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+The `mv` is an atomic rename within one filesystem. Copying directly into
+`/etc/kubernetes/manifests/` risks the kubelet reading a partially written file.
 
 Saving restarts the apiserver, because it is a static pod. Confirm it recovers:
 
@@ -376,12 +428,43 @@ kubectl get pods -n kube-system | grep apiserver
 kubectl get pods -n azure-arc | grep guard
 ```
 
+`connection reset by peer` for a few seconds is normal. If it persists,
+`kubectl` is useless — diagnose through Docker instead:
+
+```bash
+docker exec arc-aad-cluster-control-plane crictl ps -a --name kube-apiserver
+docker exec arc-aad-cluster-control-plane journalctl -u kubelet -n 30 --no-pager | grep -i manifest
+```
+
+No container listed at all means the kubelet never started the pod. Two causes
+look identical from `kubectl`:
+
+```text
+Could not process manifest file err="/etc/kubernetes/manifests/kube-apiserver.yaml:
+couldn't parse as pod(yaml: line 101: did not find expected key)"
+```
+
+is a YAML syntax error, while
+
+```text
+MountVolume.SetUp failed for volume "azure-rbac" ... hostPath type check failed:
+/etc/guard is not a directory
+```
+
+means the YAML is fine but `/etc/guard` was never created on the node. Valid
+YAML is not sufficient — the hostPath has to exist.
+
 If the apiserver does not come back, restore the backup:
 
 ```bash
 docker exec arc-aad-cluster-control-plane \
   cp /root/kube-apiserver.yaml.bak /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
+
+Recovering from the `/etc/guard` case is circular: the script needs `kubectl` to
+read the secret, and `kubectl` needs the apiserver. Restore the unpatched
+manifest first, wait for the apiserver, then rerun the script and reapply the
+patch.
 
 ### 10.4 Assign roles to Entra ID identities
 
@@ -581,6 +664,7 @@ https://portal.azure.com/#view/Microsoft_Azure_HybridCompute/AzureArcCenterBlade
 | File | Purpose |
 | --- | --- |
 | `env.sh` | Shared variables |
+| `RESTART.md` | Bringing the cluster and proxy back after a reboot |
 | `dc-k8s.yaml` | Data Controller pinned to `v1.39.0_2025-05-13` |
 | `sqlmi-body.json` | ARM body for SQL MI |
 | `postgres-body.json` | ARM body for PostgreSQL |

@@ -27,6 +27,14 @@ docker exec "$NODE" mkdir -p /etc/guard
 docker cp /tmp/guard-authn-webhook.yaml "$NODE":/etc/guard/guard-authn-webhook.yaml
 docker cp /tmp/guard-authz-webhook.yaml "$NODE":/etc/guard/guard-authz-webhook.yaml
 
+# The apiserver mounts /etc/guard with hostPath type: Directory. If it is absent
+# the kubelet never starts the static pod and the cluster becomes unreachable.
+echo "==> Verifying /etc/guard on the node"
+docker exec "$NODE" test -d /etc/guard || { echo "/etc/guard missing on $NODE - do not patch the manifest"; exit 1; }
+docker exec "$NODE" test -s /etc/guard/guard-authn-webhook.yaml || { echo "guard-authn-webhook.yaml missing on $NODE"; exit 1; }
+docker exec "$NODE" test -s /etc/guard/guard-authz-webhook.yaml || { echo "guard-authz-webhook.yaml missing on $NODE"; exit 1; }
+docker exec "$NODE" ls -l /etc/guard
+
 echo "==> Backing up the apiserver manifest"
 docker exec "$NODE" cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.bak
 
