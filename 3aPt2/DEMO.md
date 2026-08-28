@@ -183,6 +183,30 @@ credentials, which is a privilege-escalation path.
 
 ### Demo — deny, then allow
 
+**Prerequisite: remove Cluster Admin first.** Its `dataActions` are
+`Microsoft.Kubernetes/connectedClusters/*`, and role assignments are additive,
+so every "denied" step below silently succeeds while it is present:
+
+```bash
+RA_ID=$(az rest --method get \
+  --url "https://management.azure.com/subscriptions/$subscriptionId/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01" \
+  --query "value[?properties.principalId=='$AAD_OBJECT_ID' && contains(properties.roleDefinitionId,'8393591c')].id" -o tsv)
+
+az role assignment delete --ids "$RA_ID"
+```
+
+`--ids` needs the full resource ID. Passing only the trailing GUID fails with
+`MissingSubscription`, because that GUID is just the assignment's name within
+its scope and is not routable on its own.
+
+Restore it when the demo is over:
+
+```bash
+az role assignment create --role "Azure Arc Kubernetes Cluster Admin" \
+  --assignee-object-id "$AAD_OBJECT_ID" --assignee-principal-type User \
+  --scope "$ARM_ID_CLUSTER"
+```
+
 Start as Viewer, scoped to a single namespace:
 
 ```bash
@@ -197,7 +221,20 @@ Through the proxy:
 kubectl get pods -n arc-data-services       # allowed
 kubectl get secrets -n arc-data-services    # denied
 kubectl delete pod arc-aad-postgres-0 -n arc-data-services   # denied
+kubectl exec -it arc-aad-postgres-0 -n arc-data-services -c postgres -- psql -U arcuser -d postgres   # denied
 ```
+
+The `exec` denial is the clearest one to show live:
+
+```text
+error: unable to upgrade connection: pods "arc-aad-postgres-0" is forbidden:
+User "kaimcfarlane@microsoft.com" cannot create resource "pods/exec" in API
+group "" in the namespace "arc-data-services": User does not have access to
+the resource in Azure. Update role assignment to allow access.
+```
+
+Viewer grants `pods/read` but nothing ending in `/action`, and `exec` needs
+`Microsoft.Kubernetes/connectedClusters/pods/exec/action`.
 
 The denial references the Azure role assignment rather than a Kubernetes
 `ClusterRoleBinding` — that is the observable proof Azure RBAC is deciding.
