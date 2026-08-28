@@ -163,6 +163,44 @@ A `/proxies/` URL means you are on a dead proxy context — switch back to
 `kind-arc-aad-cluster`. A `127.0.0.1:<port>` URL that refuses connections means
 Docker or the Kind container is down.
 
+**`address already in use` when starting the proxy**
+
+`az connectedk8s proxy` defaults to port `47011`. Closing the terminal window
+does not always kill it — only `Ctrl+C` in the foreground reliably does — so a
+stale `arcProxy` process keeps holding the port across restarts.
+
+```bash
+ss -ltnp | grep 47011
+kill <pid>
+```
+
+Or by name, then confirm it is released:
+
+```bash
+pkill -f arcProxy
+ss -ltnp | grep 47011 || echo "port free"
+```
+
+Killing it is safe; the proxy is stateless. Alternatively pick another port —
+the kubeconfig context is rewritten to match:
+
+```bash
+az connectedk8s proxy -n $clusterName -g $resourceGroup --port 8084
+```
+
+WSL2 relays localhost to Windows, so a Windows process can also hold it:
+
+```powershell
+Get-NetTCPConnection -LocalPort 47011 -ErrorAction SilentlyContinue |
+  Select-Object LocalPort,State,OwningProcess
+```
+
+Same approach for a stuck `1433` port-forward:
+
+```bash
+pkill -f "kubectl port-forward"
+```
+
 **`connection refused` on the direct context**
 
 ```powershell
@@ -183,15 +221,56 @@ Call it by full path:
 & "$env:WINDIR\System32\wsl.exe" -d Ubuntu -- kubectl get pods -A
 ```
 
-**guard in `CrashLoopBackOff`**
+**`Post "https://<ip>:443/subjectaccessreviews": connect: connection refused`**
+
+The apiserver cannot reach the guard authorization webhook. This is not a
+permissions problem and re-running `az login` does not help. Check for a
+backend:
 
 ```bash
-kubectl logs -n azure-arc -l app=guard --all-containers --tail=100
-kubectl describe pod -n azure-arc -l app=guard
+kubectl --context kind-arc-aad-cluster get endpoints guard -n azure-arc
 ```
 
-Expected briefly during startup. If it persists, the apiserver webhook config
-in Step 10.3 of `README.md` is the place to look.
+An empty `ENDPOINTS` column means no healthy guard pod.
+
+**guard in `CrashLoopBackOff` after a restart**
+
+The usual cause is a bad certificate produced during a cold start. `init-guard`
+runs before the API server is trustworthy, fails to read the `guard` Service IP,
+and generates an empty `tls.crt`:
+
+```text
+Failed to get guard service ip ... x509: certificate signed by unknown authority
+Failed to generate server certificate ... x509: cannot parse IP address of length 0
+```
+
+It still exits 0, so the pod starts and the `guard` container dies immediately:
+
+```text
+F server.go:266] tls: failed to find any PEM data in certificate input
+```
+
+The cert lives in an `emptyDir`, and restarting a container never reruns an init
+container — so the pod loops forever. Delete the pod so the ReplicaSet recreates
+it and `init-guard` runs again:
+
+```bash
+POD=$(kubectl --context kind-arc-aad-cluster get pods -n azure-arc \
+  -l app.kubernetes.io/component=guard -o name)
+kubectl --context kind-arc-aad-cluster delete -n azure-arc $POD
+kubectl --context kind-arc-aad-cluster get endpoints guard -n azure-arc
+```
+
+The label is `app.kubernetes.io/component=guard`. `app=guard` matches nothing.
+
+```bash
+kubectl --context kind-arc-aad-cluster logs -n azure-arc $POD -c init-guard
+kubectl --context kind-arc-aad-cluster logs -n azure-arc $POD -c guard --previous
+```
+
+While guard is down, keep working on `kind-arc-aad-cluster`. That context uses a
+client certificate in `system:masters`, which RBAC authorizes before the webhook
+is consulted.
 
 ---
 
@@ -206,4 +285,17 @@ kubectl config use-context kind-arc-aad-cluster
 
 # proxy access (needs the proxy running in another terminal)
 kubectl config use-context arc-aad-cluster
+
+# free port 47011 before restarting the proxy
+pkill -f arcProxy
+ss -ltnp | grep 47011 || echo "port free"
+
+# start the proxy (blocks - own terminal)
+az connectedk8s proxy -n $clusterName -g $resourceGroup
+
+# rebuild guard after a cold start (fixes subjectaccessreviews connection refused)
+POD=$(kubectl --context kind-arc-aad-cluster get pods -n azure-arc \
+  -l app.kubernetes.io/component=guard -o name)
+kubectl --context kind-arc-aad-cluster delete -n azure-arc $POD
+kubectl --context kind-arc-aad-cluster get endpoints guard -n azure-arc
 ```
